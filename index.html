@@ -679,6 +679,8 @@ const UNIT = 10;
 const MAX_COMBOS = 3003;
 const MAX_TICKETS_SINGLE = 1000;   // 單式 / AI 抽珠最多注數
 const MAX_GROUPS = 100;            // 複式 / 膽拖最多組數
+const SMALL_SPACE = 5000;          // 符合條件嘅組合少過呢個數，就直接列晒出嚟派（唔靠亂撞）
+const GEN_TIME_LIMIT = 5000;       // 抽珠運算時限（毫秒），超過就提早停，唔會 hang 機
 
 function getColor(num) {
   if (RED_NUMBERS.includes(num)) return 'red';
@@ -1038,6 +1040,20 @@ function sampleSumCombo(pool, tb, lo, hi) {
   }
   return j === 0 && s === 0 ? out : null;
 }
+function listSumCombos(pool, tb, lo, hi) {
+  const out = [], cur = [];
+  const can = (i, j, a, b) => {
+    for (let s = Math.max(0, a); s <= Math.min(tb.maxS, b); s++) if (tb.t[tb.at(i, j, s)] > 0) return true;
+    return false;
+  };
+  (function rec(i, j, used) {
+    if (j === 0) { if (used >= lo && used <= hi) out.push([...cur]); return; }
+    if (i >= tb.n || !can(i, j, lo - used, hi - used)) return;
+    cur.push(pool[i]); rec(i + 1, j - 1, used + pool[i]); cur.pop();
+    rec(i + 1, j, used);
+  })(0, tb.k, 0);
+  return out;
+}
 function getSumRange() {
   const m = document.getElementById('sumMode').value;
   if (m === 'exact') { const v = parseInt(document.getElementById('sumExact').value); return { m, lo: v, hi: v }; }
@@ -1189,9 +1205,12 @@ document.getElementById('multiCount').onchange = () => {
   const N = +document.getElementById('multiCount').value;
   if (mode === 'multiple' && selectedBankers.size > N - 1) alert(`你已點選 ${selectedBankers.size} 個心水號碼，${N} 個號碼的複式最多只可固定 ${N - 1} 個`);
 };
+const RAND_BUF = new Uint32Array(1024);
+let randPos = RAND_BUF.length;
 function rand() {
   if (window.crypto && crypto.getRandomValues) {
-    const u = new Uint32Array(1); crypto.getRandomValues(u); return u[0] / 4294967296;
+    if (randPos >= RAND_BUF.length) { crypto.getRandomValues(RAND_BUF); randPos = 0; }
+    return RAND_BUF[randPos++] / 4294967296;
   }
   return Math.random();
 }
@@ -1337,8 +1356,11 @@ function generate() {
   const entries = [];
   let fail = 0, dup = 0;
   const seen = new Set();
+  const t0 = performance.now();
+  const timeUp = () => performance.now() - t0 > GEN_TIME_LIMIT;
   const pushUnique = drawFn => {
     for (let t = 0; t < 50; t++) {
+      if (t && timeUp()) { dup++; return; }
       const r = drawFn();
       if (!r) break;
       const key = entryText(r.entry);
@@ -1373,6 +1395,57 @@ function generate() {
   };
   const noSumMsg = '目前膽碼、顏色與號碼池條件下無符合此和值的組合，請放寬設定';
 
+  // ---- 防 hang 機 ----
+  // (a) 符合條件嘅組合如果好少（例如和值 39 得百幾個），就直接列晒出嚟逐個派：
+  //     唔會重複、派晒就停，唔使靠亂撞（以前要 1,000 注但得百幾個組合，就會不停重試而 hang 機）
+  // (b) 其他情況：連續幾注都抽唔到新組合，或者運算超過時限，就提早停
+  let cand = null, candTotal = 0, stopNote = '';
+  const prepSmall = (k, accept, sum) => {
+    if (k <= 0 || k > restPool.length) return;
+    let list = null;
+    if (sum) {
+      const tb = sumWaysTable(restPool, k, Math.max(0, sum.hi));
+      if (countSumRange(tb, sum.lo, sum.hi) <= SMALL_SPACE) list = listSumCombos(restPool, tb, sum.lo, sum.hi);
+    } else if (nCr(restPool.length, k) <= SMALL_SPACE) list = combinations(restPool, k);
+    if (list) { cand = list.filter(accept); candTotal = cand.length; }
+  };
+  const drawOne = (k, accept, sum) => {
+    if (!cand) return cyc.draw(k, accept, sum);
+    if (!cand.length) return null;
+    // 聰明組合：優先揀最多「今輪未出過」號碼嘅組合
+    let best = -1, ties = [];
+    cand.forEach((c, i) => {
+      let f = 0;
+      if (!cyc.noCycle) for (const x of c) if (cyc.left.has(x)) f++;
+      if (f > best) { best = f; ties = [i]; } else if (f === best) ties.push(i);
+    });
+    let pick = ties[Math.floor(rand() * ties.length)];
+    if (cyc.weights) {   // AI 抽珠：偏好高嘅組合較易中選
+      const ws = ties.map(i => cand[i].reduce((a, x) => a * cyc.weights[x], 1));
+      let r = rand() * ws.reduce((a, b) => a + b, 0);
+      for (let j = 0; j < ties.length; j++) { r -= ws[j]; pick = ties[j]; if (r < 0) break; }
+    }
+    const nums = cand.splice(pick, 1)[0];
+    const A = cyc.noCycle ? nums : nums.filter(x => cyc.left.has(x));
+    return { nums, A, B: nums.filter(x => !A.includes(x)) };
+  };
+  const unitWord = singleLike ? '注' : '組';
+  const runAll = (k, accept, sum, build) => {
+    prepSmall(k, accept, sum);
+    const total = cand ? Math.min(n, candTotal) : n;
+    if (cand && candTotal && n > candTotal) stopNote = `ℹ️ 符合條件嘅組合總共得 <b>${candTotal.toLocaleString('en-US')}</b> 個，已經全部列出（你要求 ${n.toLocaleString('en-US')} ${unitWord}）`;
+    let miss = 0;
+    for (let i = 0; i < total; i++) {
+      const had = entries.length;
+      pushUnique(() => { const res = drawOne(k, accept, sum); return res && build(res); });
+      miss = entries.length > had ? 0 : miss + 1;
+      if (miss >= 5 || timeUp()) {
+        if (i + 1 < total) stopNote = `⚠️ 條件太嚴，只搵到 <b>${entries.length.toLocaleString('en-US')}</b> ${unitWord}唔重複嘅組合（你要求 ${n.toLocaleString('en-US')} ${unitWord}），已提早停止；想要多啲請放寬條件`;
+        break;
+      }
+    }
+  };
+
   if (mode === 'multiple') {
     const N = +document.getElementById('multiCount').value;
     if (!N) { alert('所選範圍號碼不足，未能組成複式'); return; }
@@ -1383,10 +1456,7 @@ function generate() {
     const sum = makeSum(N, k);
     if (sum === false) { alert(noSumMsg); return; }
     const accept = x => { const all = [...bankersSel, ...x]; return hasColors(all, cfg.required) && checkMultiFilters(all, oe, bs, spreadSel, cfg); };
-    for (let i = 0; i < n; i++) pushUnique(() => {
-      const res = cyc.draw(k, accept, sum);
-      return res && { res, entry: { type: 'multiple', nums: [...bankersSel, ...res.nums].sort((a, b) => a - b) } };
-    });
+    runAll(k, accept, sum, res => ({ res, entry: { type: 'multiple', nums: [...bankersSel, ...res.nums].sort((a, b) => a - b) } }));
   } else if (singleLike) {
     const oddEven = document.getElementById('oddEvenFilter').value;
     const bigSmall = document.getElementById('bigSmallFilter').value;
@@ -1396,9 +1466,7 @@ function generate() {
     const usePat = aiModel && document.getElementById('aiPattern').value === 'on';
     if (aiModel) { cyc.weights = aiModel.w; cyc.noCycle = !document.getElementById('aiCycle').checked; }
     const accept = x => { const all = [...bankersSel, ...x]; return hasColors(all, cfg.required) && checkFilters(all, oddEven, bigSmall) && checkSpread(all, spreadSel, cfg) && (!usePat || aiPatternOk(all, aiModel, sumOn)); };
-    for (let i = 0; i < n; i++) pushUnique(() => {
-      const res = cyc.draw(k, accept, sum);
-      if (!res) return null;
+    runAll(k, accept, sum, res => {
       const nums = [...bankersSel, ...res.nums].sort((a, b) => a - b);
       const entry = { type: 'single', nums };
       if (aiModel) entry.ai = aiTags(nums, aiModel);
@@ -1417,9 +1485,7 @@ function generate() {
     if (sum === false) { alert(noSumMsg); return; }
     // 膽拖嘅條件計晒「膽 + 腳」全部號碼
     const accept = x => { const all = [...bankersSel, ...x]; return hasColors(all, cfg.required) && checkMultiFilters(all, oe, bs, spreadSel, cfg); };
-    for (let i = 0; i < n; i++) pushUnique(() => {
-      const res = cyc.draw(k, accept, sum);
-      if (!res) return null;
+    runAll(k, accept, sum, res => {
       const autoB = pickRandom(res.nums, extraB);
       const bankers = [...bankersSel, ...autoB].sort((a, b) => a - b);
       const legs = res.nums.filter(x => !autoB.includes(x)).sort((a, b) => a - b);
@@ -1429,7 +1495,7 @@ function generate() {
 
   if (!entries.length) { alert('無法產生符合條件的號碼組合，請放寬過濾條件'); return; }
   currentEntries = entries;
-  lastCycleInfo = (aiNote ? aiNote + '<br>' : '') + cyc.summary();
+  lastCycleInfo = (stopNote ? stopNote + '<br>' : '') + (aiNote ? aiNote + '<br>' : '') + cyc.summary();
   try { localStorage.setItem('ms_last_entries', JSON.stringify(entries)); } catch (e) {}
   renderEntries(entries, fail, dup);
 }
@@ -1928,7 +1994,13 @@ document.getElementById('exportBothBtn').onclick = () => {
   exportCsv();
   setTimeout(exportTxt, 800);
 };
-document.getElementById('generateBtn').onclick = generate;
+document.getElementById('generateBtn').onclick = () => {
+  const btn = document.getElementById('generateBtn');
+  if (btn.disabled) return;
+  btn.disabled = true; btn.textContent = '⏳ 抽緊，請等等…';
+  // 等一等先開始計，等個掣有時間轉做「抽緊」
+  setTimeout(() => { try { generate(); } finally { btn.disabled = false; btn.textContent = '🎲 開始抽珠'; } }, 30);
+};
 document.getElementById('clearBtn').onclick = () => {
   currentEntries = [];
   document.getElementById('resultsArea').innerHTML = '<div class="empty-state">設定條件後按「開始抽珠」</div>';
