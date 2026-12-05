@@ -1356,6 +1356,10 @@ function generate() {
   const entries = [];
   let fail = 0, dup = 0;
   const seen = new Set();
+  // 已經出過嘅號碼組合：抽珠時直接當作「唔符合條件」，等循環自動放寬去搵新組合
+  // （以前循環尾段只搵到同一注舊組合，連續撞 5 次就提早停，1,000 注得返幾百注）
+  const seenNums = new Set();
+  const numsKey = x => [...bankersSel, ...x].sort((a, b) => a - b).join(',');
   const t0 = performance.now();
   const timeUp = () => performance.now() - t0 > GEN_TIME_LIMIT;
   const pushUnique = drawFn => {
@@ -1366,6 +1370,7 @@ function generate() {
       const key = entryText(r.entry);
       if (!seen.has(key)) {
         seen.add(key);
+        seenNums.add(numsKey(r.res.nums));
         r.entry.round = cyc.commit(r.res);
         if (r.entry.type !== 'banker') r.entry.fixed = bankersSel;
         entries.push(r.entry); return;
@@ -1432,15 +1437,16 @@ function generate() {
   const unitWord = singleLike ? '注' : '組';
   const runAll = (k, accept, sum, build) => {
     prepSmall(k, accept, sum);
+    const fresh = mode === 'banker' ? accept : x => !seenNums.has(numsKey(x)) && accept(x);
     const total = cand ? Math.min(n, candTotal) : n;
     if (cand && candTotal && n > candTotal) stopNote = `ℹ️ 符合條件嘅組合總共得 <b>${candTotal.toLocaleString('en-US')}</b> 個，已經全部列出（你要求 ${n.toLocaleString('en-US')} ${unitWord}）`;
     let miss = 0;
     for (let i = 0; i < total; i++) {
       const had = entries.length;
-      pushUnique(() => { const res = drawOne(k, accept, sum); return res && build(res); });
+      pushUnique(() => { const res = drawOne(k, fresh, sum); return res && build(res); });
       miss = entries.length > had ? 0 : miss + 1;
       if (miss >= 5 || timeUp()) {
-        if (i + 1 < total) stopNote = `⚠️ 條件太嚴，只搵到 <b>${entries.length.toLocaleString('en-US')}</b> ${unitWord}唔重複嘅組合（你要求 ${n.toLocaleString('en-US')} ${unitWord}），已提早停止；想要多啲請放寬條件`;
+        if (i + 1 < total) stopNote = timeUp() && miss < 5 ? `⚠️ 運算超過時限，暫時抽到 <b>${entries.length.toLocaleString('en-US')}</b> ${unitWord}（你要求 ${n.toLocaleString('en-US')} ${unitWord}）；可以再撳一次，或者減少注數` : `⚠️ 條件太嚴，只搵到 <b>${entries.length.toLocaleString('en-US')}</b> ${unitWord}唔重複嘅組合（你要求 ${n.toLocaleString('en-US')} ${unitWord}），已提早停止；想要多啲請放寬條件`;
         break;
       }
     }
